@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -61,6 +62,11 @@ button:hover {
   background: #066849;
 }
 
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 input, textarea {
   width: 100%;
   padding: 12px;
@@ -108,6 +114,37 @@ textarea {
 
 .conversationItem:hover {
   background: #f0f7f5;
+}
+
+.conversationTop {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.unreadBadge {
+  background: #e03131;
+  color: white;
+  border-radius: 20px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: bold;
+  white-space: nowrap;
+}
+
+#unreadSummary {
+  display: inline-block;
+  background: #e03131;
+  color: white;
+  border-radius: 20px;
+  padding: 5px 11px;
+  font-size: 13px;
+  margin: 8px 0;
+}
+
+#notificationStatus {
+  margin: 8px 0;
 }
 
 .chatMessages {
@@ -256,6 +293,16 @@ textarea {
 
     <div id="adminDashboard" class="hidden">
       <p>Welcome, Administrator</p>
+
+      <div>
+        <span id="unreadSummary">0 unread messages</span>
+      </div>
+
+      <button id="enableNotifications">Enable Notifications</button>
+      <p id="notificationStatus" class="status">
+        Notifications are not enabled yet.
+      </p>
+
       <button id="logoutButton">Logout</button>
 
       <div class="adminGrid" style="margin-top:20px;">
@@ -328,6 +375,7 @@ import {
   updateDoc,
   query,
   orderBy,
+  limit,
   onSnapshot,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js";
@@ -353,6 +401,11 @@ let adminConversationListener = null;
 let adminMessageListener = null;
 let selectedConversation = null;
 let isAdmin = false;
+
+let messageWatchers = {};
+let unreadCounts = {};
+let totalUnread = 0;
+let audioContext = null;
 
 
 const $ = id => document.getElementById(id);
@@ -391,6 +444,224 @@ function displayMessage(container, data) {
 }
 
 
+// Notification sound
+
+function playAlertSound() {
+  try {
+    const AudioContextClass =
+      window.AudioContext || window.webkitAudioContext;
+
+    if (!AudioContextClass) return;
+
+    if (!audioContext) {
+      audioContext = new AudioContextClass();
+    }
+
+    if (audioContext.state === "suspended") {
+      audioContext.resume();
+    }
+
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+
+    oscillator.connect(gain);
+    gain.connect(audioContext.destination);
+
+    oscillator.frequency.value = 880;
+    oscillator.type = "sine";
+
+    gain.gain.setValueAtTime(0.001, audioContext.currentTime);
+    gain.gain.exponentialRampToValueAtTime(
+      0.2,
+      audioContext.currentTime + 0.03
+    );
+    gain.gain.exponentialRampToValueAtTime(
+      0.001,
+      audioContext.currentTime + 0.35
+    );
+
+    oscillator.start();
+    oscillator.stop(audioContext.currentTime + 0.36);
+
+  } catch (error) {
+    console.error("Sound error:", error);
+  }
+}
+
+
+// Browser notification
+
+function showBrowserNotification(name, message, conversation) {
+  if (!("Notification" in window)) return;
+
+  if (Notification.permission !== "granted") return;
+
+  if (!document.hidden) return;
+
+  try {
+    const notification = new Notification(
+      "New message from " + safeText(name),
+      {
+        body: safeText(message),
+        icon: "https://abdulhannan786.github.io/hadees-video-maker/logo.jpg",
+        tag: "hannan-chat-" + conversation
+      }
+    );
+
+    notification.onclick = () => {
+      window.focus();
+      show("adminArea");
+      $("adminArea").scrollIntoView({ behavior: "smooth" });
+      notification.close();
+    };
+
+  } catch (error) {
+    console.error("Notification error:", error);
+  }
+}
+
+
+// Unread counter
+
+function updateUnreadDisplay() {
+  totalUnread = Object.values(unreadCounts).reduce(
+    (total, count) => total + count,
+    0
+  );
+
+  $("unreadSummary").textContent =
+    totalUnread + " unread message" + (totalUnread === 1 ? "" : "s");
+
+  document.title = totalUnread > 0
+    ? "(" + totalUnread + ") Hannan Live Chat"
+    : "Hannan Live Chat";
+}
+
+
+function markConversationRead(id) {
+  unreadCounts[id] = 0;
+  updateUnreadDisplay();
+
+  const item = document.querySelector(
+    '[data-conversation-id="' + id + '"]'
+  );
+
+  if (item) {
+    const badge = item.querySelector(".unreadBadge");
+    if (badge) badge.remove();
+  }
+}
+
+
+// Watch for new messages in each conversation
+
+function watchConversationMessages(id, visitorName) {
+  if (messageWatchers[id]) return;
+
+  const messagesQuery = query(
+    collection(db, "conversations", id, "messages"),
+    orderBy("createdAt", "desc"),
+    limit(1)
+  );
+
+  let firstSnapshot = true;
+
+  const unsubscribe = onSnapshot(
+    messagesQuery,
+    snapshot => {
+
+      if (firstSnapshot) {
+        firstSnapshot = false;
+        return;
+      }
+
+      snapshot.docChanges().forEach(change => {
+        if (change.type !== "added") return;
+
+        const message = change.doc.data();
+
+        if (message.senderRole !== "visitor") return;
+
+        playAlertSound();
+
+        showBrowserNotification(
+          visitorName,
+          message.text,
+          id
+        );
+
+        if (selectedConversation !== id) {
+          unreadCounts[id] = (unreadCounts[id] || 0) + 1;
+          updateUnreadDisplay();
+          renderConversationList();
+        }
+      });
+    },
+    error => {
+      console.error("Message notification listener error:", error);
+    }
+  );
+
+  messageWatchers[id] = unsubscribe;
+}
+
+
+let latestConversations = [];
+
+function renderConversationList() {
+  const list = $("conversationList");
+  list.innerHTML = "";
+
+  if (latestConversations.length === 0) {
+    list.textContent = "No conversations yet.";
+    return;
+  }
+
+  latestConversations.forEach(conversation => {
+    const id = conversation.id;
+    const data = conversation.data;
+
+    const item = document.createElement("div");
+    item.className = "conversationItem";
+    item.dataset.conversationId = id;
+
+    const top = document.createElement("div");
+    top.className = "conversationTop";
+
+    const name = document.createElement("strong");
+    name.textContent = safeText(data.visitorName || "Visitor");
+
+    top.appendChild(name);
+
+    const unread = unreadCounts[id] || 0;
+
+    if (unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "unreadBadge";
+      badge.textContent = unread + " new";
+      top.appendChild(badge);
+    }
+
+    const preview = document.createElement("div");
+    preview.className = "status";
+    preview.textContent = safeText(
+      data.lastMessage || "New conversation"
+    );
+
+    item.appendChild(top);
+    item.appendChild(preview);
+
+    item.addEventListener("click", () => {
+      selectConversation(id, data.visitorName);
+    });
+
+    list.appendChild(item);
+  });
+}
+
+
+// Chat window controls
+
 $("chatButton").addEventListener("click", () => {
   $("chatBox").classList.toggle("hidden");
 });
@@ -402,6 +673,45 @@ $("closeChat").addEventListener("click", () => {
 $("openAdmin").addEventListener("click", () => {
   show("adminArea");
   $("adminArea").scrollIntoView({ behavior: "smooth" });
+});
+
+
+// Enable browser notifications
+
+$("enableNotifications").addEventListener("click", async () => {
+  if (!("Notification" in window)) {
+    setStatus(
+      "notificationStatus",
+      "This browser does not support notifications."
+    );
+    return;
+  }
+
+  try {
+    const permission = await Notification.requestPermission();
+
+    if (permission === "granted") {
+      setStatus(
+        "notificationStatus",
+        "Notifications enabled successfully."
+      );
+      $("enableNotifications").textContent = "Notifications Enabled";
+      playAlertSound();
+
+    } else {
+      setStatus(
+        "notificationStatus",
+        "Notification permission was not granted. Check browser settings."
+      );
+    }
+
+  } catch (error) {
+    console.error(error);
+    setStatus(
+      "notificationStatus",
+      "Could not enable notifications."
+    );
+  }
 });
 
 
@@ -601,36 +911,23 @@ function startAdminDashboard() {
   adminConversationListener = onSnapshot(
     conversationsQuery,
     snapshot => {
-      const list = $("conversationList");
-      list.innerHTML = "";
-
-      if (snapshot.empty) {
-        list.textContent = "No conversations yet.";
-        return;
-      }
+      latestConversations = [];
 
       snapshot.forEach(conversationDoc => {
         const data = conversationDoc.data();
 
-        const item = document.createElement("div");
-        item.className = "conversationItem";
-
-        const name = document.createElement("strong");
-        name.textContent = safeText(data.visitorName || "Visitor");
-
-        const preview = document.createElement("div");
-        preview.className = "status";
-        preview.textContent = safeText(data.lastMessage || "New conversation");
-
-        item.appendChild(name);
-        item.appendChild(preview);
-
-        item.addEventListener("click", () => {
-          selectConversation(conversationDoc.id, data.visitorName);
+        latestConversations.push({
+          id: conversationDoc.id,
+          data
         });
 
-        list.appendChild(item);
+        watchConversationMessages(
+          conversationDoc.id,
+          data.visitorName || "Visitor"
+        );
       });
+
+      renderConversationList();
     },
     error => {
       console.error(error);
@@ -645,6 +942,8 @@ function startAdminDashboard() {
 
 function selectConversation(id, name) {
   selectedConversation = id;
+
+  markConversationRead(id);
 
   $("selectedVisitor").textContent = "Chat with " + safeText(name);
   show("adminReplyArea");
@@ -733,6 +1032,17 @@ $("logoutButton").addEventListener("click", async () => {
     if (adminConversationListener) adminConversationListener();
     if (adminMessageListener) adminMessageListener();
 
+    Object.values(messageWatchers).forEach(unsubscribe => {
+      unsubscribe();
+    });
+
+    messageWatchers = {};
+    unreadCounts = {};
+    latestConversations = [];
+    totalUnread = 0;
+
+    updateUnreadDisplay();
+
     await signOut(auth);
 
     isAdmin = false;
@@ -743,6 +1053,10 @@ $("logoutButton").addEventListener("click", async () => {
 
     $("adminEmail").value = "";
     $("adminPassword").value = "";
+
+    $("conversationList").innerHTML = "";
+    $("adminMessages").innerHTML = "";
+    hide("adminReplyArea");
 
   } catch (error) {
     console.error(error);
@@ -765,4 +1079,3 @@ onAuthStateChanged(auth, user => {
 
 </body>
 </html>
-
